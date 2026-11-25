@@ -1,0 +1,1 @@
+console.log("Braille to Hindi Converter is ready!");
