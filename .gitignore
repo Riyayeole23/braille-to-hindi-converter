@@ -1,0 +1,9 @@
+
+backend/devanagari_base64.txt
+backend/braille-patterns_base64.txt
+
+__pycache__/
+*.pyc
+backend/devanagari.cti_files/
+
+braille_cells_result.png

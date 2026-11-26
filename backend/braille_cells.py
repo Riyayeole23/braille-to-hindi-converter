@@ -1,181 +1,286 @@
 
 import cv2
 import numpy as np
+import os
+
+# =============== SETTINGS ===============
+ROW_TOLERANCE = 8
+COLUMN_TOLERANCE = 12
+
+MIN_CELL_GAP = 65
+MAX_CELL_GAP = 90
+
+DOT_COLUMN_SPACING = 26
+WORK_WIDTH = 900
+
+SAVE_RESULT = True
+SHOW_WINDOWS = True
+# ========================================
 
 
-def correct_tilt(points):
-    """
-    Correct slight image rotation using PCA.
-    """
+def cluster_positions(values, tolerance):
+    """Group nearby coordinates together."""
 
-    points = np.asarray(points, dtype=np.float32)
-
-    if len(points) < 3:
-        return points, 0.0
-
-    center = np.mean(points, axis=0)
-    centered = points - center
-
-    covariance = np.cov(centered.T)
-
-    eigenvalues, eigenvectors = np.linalg.eigh(covariance)
-
-    direction = eigenvectors[:, np.argmax(eigenvalues)]
-
-    angle = np.degrees(
-        np.arctan2(direction[1], direction[0])
-    )
-
-    if angle > 45:
-        angle -= 90
-    elif angle < -45:
-        angle += 90
-
-    corrected_angle = -angle
-
-    radians = np.radians(corrected_angle)
-
-    rotation = np.array([
-        [np.cos(radians), -np.sin(radians)],
-        [np.sin(radians), np.cos(radians)]
-    ])
-
-    corrected = (points - center) @ rotation.T + center
-
-    return corrected, corrected_angle
-
-
-def estimate_spacing(points):
-    """
-    Estimate distance between nearby detected dots.
-    """
-
-    if len(points) < 2:
-        return None
-
-    distances = np.linalg.norm(
-        points[:, None, :] - points[None, :, :],
-        axis=2
-    )
-
-    np.fill_diagonal(distances, np.inf)
-
-    nearest = np.min(distances, axis=1)
-
-    return float(np.median(nearest))
-
-
-def group_braille_cells(points):
-    """
-    Create experimental groups of nearby Braille dots.
-
-    Note: This is a preliminary grouping method.
-    It does not yet guarantee correct Braille cells.
-    """
-
-    points = np.asarray(points, dtype=np.float32)
-
-    if len(points) < 2:
-        print("Not enough dots to group.")
+    if len(values) == 0:
         return []
 
-    # Step 1: Correct slight tilt
-    points, angle = correct_tilt(points)
+    sorted_values = np.sort(values)
+    groups = [[sorted_values[0]]]
 
-    print("Estimated correction angle:", round(angle, 2))
+    for value in sorted_values[1:]:
+        if value - groups[-1][-1] <= tolerance:
+            groups[-1].append(value)
+        else:
+            groups.append([value])
 
-    # Step 2: Sort dots from top to bottom
-    points = points[np.argsort(points[:, 1])]
+    return [np.mean(group) for group in groups]
 
-    # Step 3: Estimate dot spacing
-    spacing = estimate_spacing(points)
 
-    if spacing is None or spacing <= 0:
-        print("Unable to estimate dot spacing.")
-        return []
+def group_rows(dots):
+    """Group dots into horizontal rows."""
 
-    print("Estimated dot spacing:", round(spacing, 2))
+    row_positions = cluster_positions(
+        dots[:, 1],
+        ROW_TOLERANCE
+    )
 
-    # Step 4: Group nearby points
-    cells = []
+    rows = []
 
-    # Store integer indexes instead of NumPy arrays
-    remaining = list(range(len(points)))
-
-    while remaining:
-
-        first_index = remaining.pop(0)
-
-        first = points[first_index]
-
-        cell = [first]
-
-        selected_indices = []
-
-        for index in remaining:
-
-            point = points[index]
-
-            dx = abs(point[0] - first[0])
-            dy = abs(point[1] - first[1])
-
-            if (
-                dx <= spacing * 2.5
-                and dy <= spacing * 3.5
-            ):
-                cell.append(point)
-                selected_indices.append(index)
-
-        # Remove selected indexes safely
-        remaining = [
-            index
-            for index in remaining
-            if index not in selected_indices
+    for y in row_positions:
+        row_dots = dots[
+            np.abs(dots[:, 1] - y) <= ROW_TOLERANCE
         ]
 
-        cells.append(np.array(cell))
+        rows.append(row_dots)
 
-    print("Candidate groups:", len(cells))
+    return rows
+
+
+def group_text_lines(rows):
+    """Group nearby dot rows into text lines."""
+
+    if len(rows) == 0:
+        return []
+
+    row_positions = [
+        np.mean(row[:, 1])
+        for row in rows
+    ]
+
+    gaps = np.diff(row_positions)
+
+    if len(gaps) == 0:
+        return [rows]
+
+    small_gaps = gaps[
+        (gaps >= 15) & (gaps <= 50)
+    ]
+
+    normal_gap = (
+        np.median(small_gaps)
+        if len(small_gaps) > 0
+        else 26
+    )
+
+    split_limit = normal_gap * 1.8
+
+    text_lines = []
+    current_line = [rows[0]]
+
+    for i in range(1, len(rows)):
+
+        gap = row_positions[i] - row_positions[i - 1]
+
+        if gap > split_limit:
+            text_lines.append(current_line)
+            current_line = []
+
+        current_line.append(rows[i])
+
+    text_lines.append(current_line)
+
+    return text_lines
+
+
+def find_column_positions(dots):
+    """Find the horizontal positions of detected dot columns."""
+
+    return cluster_positions(
+        dots[:, 0],
+        COLUMN_TOLERANCE
+    )
+
+
+def estimate_cell_spacing(columns):
+    """Estimate the repeated horizontal distance between cells."""
+
+    gaps = np.diff(columns)
+
+    possible_gaps = gaps[
+        (gaps >= MIN_CELL_GAP) &
+        (gaps <= MAX_CELL_GAP)
+    ]
+
+    if len(possible_gaps) == 0:
+        return 78
+
+    return float(np.median(possible_gaps))
+
+
+def find_cell_positions(columns):
+    """
+    Estimate cell starting positions.
+
+    A cell can still be included if only one
+    of its two columns contains detected dots.
+    """
+
+    if len(columns) == 0:
+        return []
+
+    spacing = estimate_cell_spacing(columns)
+
+    first_position = columns[0]
+    last_position = columns[-1]
+
+    cell_positions = []
+
+    position = first_position
+
+    while position <= last_position:
+
+        cell_positions.append(position)
+        position += spacing
+
+    return cell_positions
+
+
+def group_braille_cells(dots):
+    """Group detected dots into candidate Braille cells."""
+
+    if dots is None or len(dots) == 0:
+        return []
+
+    dots = np.asarray(dots, dtype=np.float32)
+
+    rows = group_rows(dots)
+
+    text_lines = group_text_lines(rows)
+
+    columns = find_column_positions(dots)
+
+    cell_positions = find_cell_positions(columns)
+
+    cells = []
+
+    for line_number, line in enumerate(text_lines):
+
+        line_dots = np.vstack(line)
+
+        for cell_x in cell_positions:
+
+            left_column = (
+                np.abs(line_dots[:, 0] - cell_x)
+                <= COLUMN_TOLERANCE
+            )
+
+            right_column = (
+                np.abs(
+                    line_dots[:, 0] -
+                    (cell_x + DOT_COLUMN_SPACING)
+                )
+                <= COLUMN_TOLERANCE
+            )
+
+            selected = line_dots[
+                left_column | right_column
+            ]
+
+            if len(selected) > 0:
+                cells.append(selected)
 
     return cells
 
 
 def show_cells(image, cells):
-    """
-    Display candidate groups with different numbers.
-    """
+    """Display candidate Braille cells with blue boxes."""
 
     output = image.copy()
 
-    for cell_number, cell in enumerate(cells):
+    scale = image.shape[1] / WORK_WIDTH
 
-        for x, y in cell:
+    for i, cell in enumerate(cells):
 
+        scaled = cell * scale
+
+        x_min = int(np.min(scaled[:, 0]))
+        x_max = int(np.max(scaled[:, 0]))
+
+        y_min = int(np.min(scaled[:, 1]))
+        y_max = int(np.max(scaled[:, 1]))
+
+        cv2.rectangle(
+            output,
+            (x_min - 12, y_min - 12),
+            (x_max + 12, y_max + 12),
+            (255, 0, 0),
+            2
+        )
+
+        for x, y in scaled:
             cv2.circle(
                 output,
                 (int(x), int(y)),
-                7,
+                5,
                 (0, 255, 0),
                 2
             )
 
-        if len(cell) > 0:
+        cv2.putText(
+            output,
+            str(i + 1),
+            (x_min, max(20, y_min - 15)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (0, 0, 255),
+            2
+        )
 
-            x, y = cell[0]
+    if SAVE_RESULT:
 
-            cv2.putText(
-                output,
-                str(cell_number + 1),
-                (int(x), int(y) - 12),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
-                (255, 0, 0),
-                2
+        output_path = os.path.join(
+            os.path.dirname(
+                os.path.dirname(
+                    os.path.abspath(__file__)
+                )
+            ),
+            "test_images",
+            "braille_cells_result.png"
+        )
+
+        cv2.imwrite(output_path, output)
+
+        print("\nSaved result:", output_path)
+
+    if SHOW_WINDOWS:
+
+        try:
+            cv2.namedWindow(
+                "Braille Cell Groups",
+                cv2.WINDOW_NORMAL
             )
 
-    cv2.imshow("Braille Candidate Groups", output)
+            cv2.imshow(
+                "Braille Cell Groups",
+                output
+            )
 
-    print("Press any key to close the grouping window.")
+            print("Press any key to close the window.")
 
-    cv2.waitKey(0)
-    cv2.destroyAllWindows()
+            cv2.waitKey(0)
+            cv2.destroyAllWindows()
+
+        except cv2.error:
+            print("Could not display image.")
+
+    return output
